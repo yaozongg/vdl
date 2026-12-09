@@ -1,0 +1,9 @@
+# 私密 / 本机数据，不要提交
+token.txt
+server.log
+downloads/
+venv/
+app/build/
+shortcut/*.shortcut
+.DS_Store
+__pycache__/

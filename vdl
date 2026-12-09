@@ -1,0 +1,52 @@
+#!/bin/zsh
+# 下载视频到 Mac 的「下载」文件夹。
+# 用法：vdl [-q 清晰度] <链接或分享文字>     不带链接时读取剪贴板
+#   清晰度：best(原画, 默认) 1080 720 480 small(压缩省空间)
+# 支持：抖音 小红书 B站 YouTube X Instagram TikTok
+DIR="$HOME/Downloads"
+TOKEN=$(cat "$HOME/vdl-server/token.txt")
+PORT=8765
+
+notify() { [[ -n "$VDL_QUIET" ]] && return; osascript -e "display notification \"$2\" with title \"$1\"" 2>/dev/null; }
+
+# 服务监听在 Wi-Fi 和 Tailscale 地址上，哪个能用就用哪个
+HOST=""
+for ip in $(ipconfig getifaddr en0) $(ifconfig | awk '/inet 100\./{print $2}'); do
+  if curl -s -m 3 "http://$ip:$PORT/ping?token=$TOKEN" | grep -q ok; then HOST=$ip; break; fi
+done
+[[ "$1" == "--check" ]] && { [[ -n "$HOST" ]] && { echo ok; exit 0; } || { echo down; exit 1; }; }
+
+Q=best
+if [[ "$1" == "-q" ]]; then Q="$2"; shift 2; fi
+TEXT="$*"
+[[ -z "$TEXT" ]] && TEXT=$(pbpaste)
+if [[ "$TEXT" != *http* ]]; then
+  echo "没有找到链接，请先复制分享链接"; notify "视频下载" "没有找到链接，请先复制分享链接"; exit 1
+fi
+if [[ -z "$HOST" ]]; then
+  echo "下载服务没有运行"; notify "视频下载" "下载服务没有运行"; exit 1
+fi
+
+echo "正在下载…"
+notify "视频下载" "开始下载…"
+TMP=$(mktemp -d)
+ENC=$(python3 -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))' "$TEXT")
+HDR="$TMP/headers"
+curl -s -m 900 -D "$HDR" -o "$TMP/body" "http://$HOST:$PORT/dl?token=$TOKEN&q=$Q&url=$ENC"
+
+if ! grep -qi '^content-type: video/' "$HDR"; then
+  MSG=$(cat "$TMP/body"); rm -rf "$TMP"
+  echo "$MSG"; notify "视频下载失败" "$MSG"; exit 1
+fi
+
+NAME=$(grep -i '^content-disposition:' "$HDR" | sed -E "s/.*filename\*=UTF-8''([^;[:space:]]+).*/\1/" | tr -d '\r')
+NAME=$(python3 -c 'import urllib.parse,sys;print(urllib.parse.unquote(sys.argv[1]))' "$NAME")
+[[ -z "$NAME" || "$NAME" != *.mp4 ]] && NAME="video.mp4"
+OUT="$DIR/$NAME"; n=1
+while [[ -e "$OUT" ]]; do OUT="$DIR/${NAME%.mp4} ($n).mp4"; n=$((n+1)); done
+mv "$TMP/body" "$OUT"; rm -rf "$TMP"
+
+echo "已保存：$OUT"
+notify "视频下载" "已保存到「下载」：${NAME}"
+[[ -z "$VDL_QUIET" ]] && open -R "$OUT"
+exit 0

@@ -1,8 +1,50 @@
 # vdl · 视频下载
 
-在 Mac 上自建的视频下载小工具：复制分享链接，一键下载成 mp4。iPhone 上通过快捷指令让 Mac 代为下载，完成后自动存入相册。
+在 Mac 上自建的视频下载小工具：复制分享链接，一键下载成 mp4。iPhone / 安卓手机上通过 App 或快捷指令让 Mac 代为下载，完成后自动存入相册。
 
 支持：抖音、小红书、B站、YouTube、X、Instagram、TikTok（底层是 [yt-dlp](https://github.com/yt-dlp/yt-dlp)，抖音走免登录的手机分享页）。
+
+## 支持的平台
+
+手机 App 和 Mac 端只负责收发链接，真正解析和下载的是 Mac 上的下载服务（[yt-dlp](https://github.com/yt-dlp/yt-dlp) + 单独写的抖音解析），所以各端能下的平台完全一样。
+
+**已实测**
+
+| 平台 | 说明 |
+|---|---|
+| 抖音 | 无水印，最高 1080p，短链也能识别 |
+| 小红书 | 视频笔记（图文笔记没有视频） |
+| B站 | 最高 1080p（更高画质需要大会员登录，暂未配置） |
+| YouTube | 普通视频、Shorts，最高 1080p（选 H.264 编码，手机兼容性好） |
+| X（推特） | 推文里的视频 |
+| Instagram | Reels |
+| TikTok | 部分视频有地区限制 |
+
+**理论上也支持（未逐一测试）**：yt-dlp 支持一千多个网站，比如微博、西瓜视频、Vimeo、Twitch（回放和剪辑）、Reddit、Facebook、Dailymotion、SoundCloud（音频）等，分享链接给它大多能直接用。
+
+**不支持**
+
+- 付费正版平台的加密内容（Netflix、Disney+、爱奇艺 / 腾讯视频 / 优酷会员内容等，有 DRM）
+- 需要登录才能看的内容（私密视频、仅粉丝可见、B站大会员画质等）
+- 正在进行中的直播
+
+## 手机 App
+
+到 [Releases](https://github.com/yaozongg/vdl/releases/latest) 下载：
+
+| 平台 | 文件 | 安装 |
+|---|---|---|
+| 安卓 10+ | `vdl-android.apk` | 直接点开安装（允许「安装未知来源应用」） |
+| iPhone（iOS 15+） | `vdl-ios.ipa` | 用 [TrollStore](https://github.com/opa334/TrollStore) 安装。**测试版**：已知在部分 iOS 16 设备上启动闪退，排查中 |
+
+装好后点右上角 ⚙️ 设置，填写：
+
+- **Mac 地址**：Mac 的局域网 IP（在外面可通过 WireGuard 连回家）或 Tailscale IP
+- **令牌**：Mac 上 `~/vdl-server/token.txt` 的内容
+
+用法：在抖音 / 小红书 / B站等 App 里「分享 → 视频下载」，或复制链接后打开 App 自动识别 → 选清晰度（带预估大小）→ Mac 下载，App 显示进度 → 自动存入相册。
+
+> 发布版不内置令牌和地址。自己编译时 `ios/build.sh`、安卓 `gradle assembleRelease` 会从本机读取并写进 App，这样编出的安装包不要外传。
 
 ## 功能
 
@@ -16,7 +58,7 @@
 ## 工作方式
 
 ```
-iPhone 快捷指令 ──(Tailscale)──┐
+手机 App / iPhone 快捷指令 ──(局域网 / WireGuard / Tailscale)──┐
 Mac App / 快捷键 / 终端 vdl ──────┤──> server.py（本机 HTTP 服务，端口 8765）──> yt-dlp / 抖音解析 ──> mp4
 ```
 
@@ -45,6 +87,8 @@ cd ~/vdl-server && ./install.sh
 | `server.py` | 下载服务 |
 | `vdl` | 终端命令，Mac App 和 Mac 快捷指令都调用它 |
 | `app/` | Mac App（SwiftUI），`build.sh` 编译 |
+| `ios/` | iPhone App（SwiftUI + 分享扩展），`build.sh` 编译成 IPA；`PUBLIC=1` 编译不含令牌的发布版 |
+| `android/` | 安卓 App（Kotlin + Jetpack Compose），`gradle assembleRelease`；`VDL_PUBLIC=1` 编译发布版 |
 | `shortcut/build.py` | 生成 iPhone 快捷指令（会把你的 token 和地址写进去，生成的文件不要外传） |
 | `shortcut/build_mac.py` | 生成 Mac 快捷指令 |
 | `launchd/` | 开机自启配置模板 |

@@ -161,8 +161,12 @@ def douyin_download(url, key, q="best"):
             with urllib.request.urlopen(req, timeout=30) as r, open(path + ".part", "wb") as f:
                 if "video" not in (r.headers.get("Content-Type") or ""):
                     raise IOError("不是视频: " + str(r.headers.get("Content-Type")))
+                total, got = int(r.headers.get("Content-Length") or 0), 0
                 while chunk := r.read(1 << 20):
                     f.write(chunk)
+                    got += len(chunk)
+                    if total:
+                        PROG[key] = f"{got * 100 // total}%"
             os.replace(path + ".part", path)
             return path, None
         except Exception as e:
@@ -206,6 +210,7 @@ def download(url, q="best"):
     key = hashlib.md5((url + "|" + q).encode()).hexdigest()[:12]
     path, err = _download(url, q, key)
     if path and q == "small" and not os.path.exists(path[:-4] + ".done"):
+        PROG[key] = "压缩中"
         compress(path)
     if path:
         open(path[:-4] + ".done", "w").close()
@@ -345,12 +350,35 @@ def _download(url, q, key):
         json.dump(info, fh)
     cmd = base + ["-f", FORMAT, "--merge-output-format", "mp4",
                   "-o", os.path.join(OUT, key + ".%(ext)s"), "--load-info-json", jf]
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    cmd = [a for a in cmd if a != "--no-progress"]
+    cmd[1:1] = ["--newline", "--progress-template", "download:PROG %(progress._percent_str)s"]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    timer = threading.Timer(600, p.kill)
+    timer.start()
+    other, stream, last = [], 0, 0.0
+    for line in p.stdout:
+        if line.startswith("PROG "):
+            try:
+                v = float(line[5:].strip().rstrip("%"))
+            except ValueError:
+                continue
+            if v + 50 < last:  # 进入下一段（音频）
+                stream += 1
+            last = v
+            # 视频段占 90%，音频段占 10%
+            done = v * 0.9 if stream == 0 else 90 + v * 0.1
+            PROG[key] = f"{min(int(done), 99)}%"
+        else:
+            other.append(line)
+    p.wait()
+    timer.cancel()
     os.remove(jf)
     files = glob.glob(os.path.join(OUT, key + ".mp4"))
     if p.returncode == 0 and files:
         return files[0], None
-    err = (p.stderr or p.stdout).strip().splitlines()
+    if p.returncode < 0:
+        raise subprocess.TimeoutExpired(cmd, 600)
+    err = "".join(other).strip().splitlines()
     return None, (err[-1] if err else "未知错误")
 
 
@@ -365,9 +393,11 @@ def friendly(err):
 
 
 JOBS = {}
+PROG = {}  # 下载 key -> 进度文字
 
 
 def run_job(jid, url, q):
+    JOBS[jid]["key"] = hashlib.md5((url + "|" + q).encode()).hexdigest()[:12]
     try:
         path, err = download(url, q)
     except subprocess.TimeoutExpired:
@@ -439,8 +469,9 @@ class H(BaseHTTPRequestHandler):
             j = JOBS.get(q.get("id", [""])[0])
             if not j:
                 return self._text("error:任务不存在（Mac 上的服务可能重启过），请重新运行")
-            return self._text("ready" if j["state"] == "ready" else
-                              "error:" + j["err"] if j["state"] == "error" else "pending")
+            if j["state"] == "pending":  # 快捷指令只认 "pending" 开头，后面附进度给 App 用
+                return self._text(("pending " + PROG.get(j.get("key"), "")).strip())
+            return self._text("ready" if j["state"] == "ready" else "error:" + j["err"])
         if u.path == "/file":
             j = JOBS.get(q.get("id", [""])[0])
             if not j or j["state"] != "ready":

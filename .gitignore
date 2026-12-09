@@ -7,3 +7,16 @@ app/build/
 shortcut/*.shortcut
 .DS_Store
 __pycache__/
+
+# 手机 App：签名密钥、本机路径、编译产物、编译工具
+android-tools/
+android/vdl.keystore
+android/keystore.properties
+android/local.properties
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+ios/build/
+ios/.lan_ip
+dist/

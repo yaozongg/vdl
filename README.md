@@ -35,7 +35,7 @@
 | 平台 | 文件 | 安装 |
 |---|---|---|
 | 安卓 10+ | `vdl-android.apk` | 直接点开安装（允许「安装未知来源应用」） |
-| iPhone（iOS 15+） | `vdl-ios.ipa` | 用 [TrollStore](https://github.com/opa334/TrollStore) 安装。如果启动闪退，是签名问题：先用签名工具（如 appsdupm3）重新签名再安装 |
+| iPhone（iOS 15+） | `vdl-ios.ipa` | 用 [TrollStore](https://github.com/opa334/TrollStore) 安装。如果启动闪退，是签名问题：先用签名工具（如 appsdump3）重新签名再安装 |
 
 装好后点右上角 ⚙️ 设置，填写：
 

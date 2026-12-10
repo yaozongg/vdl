@@ -137,13 +137,14 @@ class Model(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val errs = mutableListOf<String>()
             try {
-                for (engine in if (localFirst) listOf("本机", "Mac") else listOf("Mac", "本机")) {
+                val engines = if (BuildConfig.STANDALONE) listOf("本机") else if (localFirst) listOf("本机", "Mac") else listOf("Mac", "本机")
+                for (engine in engines) {
                     try {
                         if (engine == "本机") {
                             val p = Local.options(getApplication(), text)
                             prepared = p
                             options = p.options
-                            addMacCompress(p.duration)
+                            if (!BuildConfig.STANDALONE) addMacCompress(p.duration)
                         } else {
                             val r = Api.text("/options", listOf("url" to text), 90000)
                             online = true
@@ -153,7 +154,7 @@ class Model(app: Application) : AndroidViewModel(app) {
                         optionsFor = text; optionsFrom = engine
                         return@launch
                     } catch (e: Exception) {
-                        errs += "$engine：" + (if (engine == "本机") Local.friendly(e) else friendly(e))
+                        errs += (if (BuildConfig.STANDALONE) "" else "$engine：") + (if (engine == "本机") Local.friendly(e) else friendly(e))
                     }
                 }
                 error = errs.joinToString("\n")
@@ -177,7 +178,8 @@ class Model(app: Application) : AndroidViewModel(app) {
     fun start(quality: String) {
         val text = optionsFor
         val useLocal = optionsFrom == "本机" && !quality.startsWith("压缩")
-        val job = Job(link = text, quality = quality, platform = platformName(text), engine = if (useLocal) "本机" else "Mac")
+        val job = Job(link = text, quality = quality, platform = platformName(text),
+            engine = if (BuildConfig.STANDALONE) "" else if (useLocal) "本机" else "Mac")
         jobs.add(0, job)
         options = emptyList(); input = ""
         val p = prepared
@@ -192,8 +194,8 @@ class Model(app: Application) : AndroidViewModel(app) {
                     persist(); return@launch
                 } catch (e: Exception) {
                     val m = Local.friendly(e)
-                    if (Api.discover() == null) {
-                        update(job.id) { it.copy(state = JobState.Failed("本机下载失败：$m")) }
+                    if (BuildConfig.STANDALONE || Api.discover() == null) {
+                        update(job.id) { it.copy(state = JobState.Failed(if (BuildConfig.STANDALONE) m else "本机下载失败：$m")) }
                         notify("下载失败", m); persist(); return@launch
                     }
                     update(job.id) { it.copy(engine = "Mac", state = JobState.Waiting("本机失败，改用 Mac")) }
@@ -315,7 +317,9 @@ fun Screen(m: Model) {
                 title = {
                     Column {
                         Text("视频下载")
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (BuildConfig.STANDALONE) Text("抖音 · 小红书 · B站 · 微博 · 西瓜 · AcFun",
+                            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
+                        else Row(verticalAlignment = Alignment.CenterVertically) {
                             Box(Modifier.size(8.dp).clip(CircleShape).background(
                                 when (m.online) { null -> Color.Gray; true -> Color(0xFF34C759); false -> Color.Red }))
                             Spacer(Modifier.width(5.dp))
@@ -324,7 +328,7 @@ fun Screen(m: Model) {
                         }
                     }
                 },
-                actions = { IconButton(onClick = { settings = true }) { Icon(Icons.Default.Settings, "设置") } },
+                actions = { if (!BuildConfig.STANDALONE) IconButton(onClick = { settings = true }) { Icon(Icons.Default.Settings, "设置") } },
             )
         },
     ) { pad ->
@@ -364,7 +368,7 @@ fun Screen(m: Model) {
                 }
             } }
             if (m.options.isNotEmpty()) {
-                item { Text("选择清晰度（${if (m.optionsFrom == "本机") "手机本机下载" else "Mac 下载"}）", style = MaterialTheme.typography.titleSmall) }
+                item { Text(if (BuildConfig.STANDALONE) "选择清晰度" else "选择清晰度（${if (m.optionsFrom == "本机") "手机本机下载" else "Mac 下载"}）", style = MaterialTheme.typography.titleSmall) }
                 items(m.options) { o ->
                     Card(Modifier.fillMaxWidth().clickable { m.start(o) }) {
                         Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {

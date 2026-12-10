@@ -144,6 +144,7 @@ fun platformName(s: String): String {
     return listOf(
         "douyin" to "抖音", "xhslink" to "小红书", "xiaohongshu" to "小红书", "bilibili" to "B站", "b23.tv" to "B站",
         "bili2233" to "B站", "youtu" to "YouTube", "x.com" to "X", "twitter" to "X", "instagram" to "Instagram",
-        "tiktok" to "TikTok",
+        "tiktok" to "TikTok", "weibo" to "微博", "ixigua" to "西瓜视频", "toutiao" to "今日头条", "acfun" to "AcFun",
+        "zhihu" to "知乎", "kuaishou" to "快手",
     ).firstOrNull { l.contains(it.first) }?.second ?: "视频"
 }

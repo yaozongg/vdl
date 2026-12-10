@@ -81,8 +81,8 @@ object Api {
         }
     }
 
-    /** 下载成品视频并存入相册（Movies/视频下载），返回标题 */
-    suspend fun saveToGallery(ctx: Context, jobId: String, progress: (Float) -> Unit): String = withContext(Dispatchers.IO) {
+    /** 下载成品视频并存入相册（Movies/视频下载），返回 (标题, 相册里的 uri) */
+    suspend fun saveToGallery(ctx: Context, jobId: String, progress: (Float) -> Unit): Pair<String, String> = withContext(Dispatchers.IO) {
         val c = url(active ?: throw ApiException(OFFLINE), "/file", listOf("id" to jobId)).openConnection() as HttpURLConnection
         c.connectTimeout = 8000
         c.readTimeout = 60000
@@ -127,7 +127,7 @@ object Api {
                 cr.delete(uri, null, null)
                 throw e
             }
-            title
+            title to uri.toString()
         } finally {
             c.disconnect()
         }

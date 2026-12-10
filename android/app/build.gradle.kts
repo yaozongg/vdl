@@ -22,8 +22,8 @@ android {
         applicationId = if (standalone) "local.vdl.lite" else "local.vdl"
         minSdk = 29          // Android 10+：存相册不需要存储权限
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 3
+        versionName = "1.3"
         buildConfigField("String", "TOKEN", "\"$token\"")
         buildConfigField("String", "HOSTS", "\"$hosts\"")
         buildConfigField("boolean", "STANDALONE", "$standalone")

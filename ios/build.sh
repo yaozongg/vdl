@@ -40,11 +40,11 @@ SW=(xcrun -sdk iphoneos swiftc -target $T -sdk "$SDK" -O -swift-version 5)
 if [[ $VARIANT == py ]]; then
     PYX=../ios-tools/python/Python.xcframework; FW=$PYX/ios-arm64
     xcrun -sdk iphoneos clang -target $T -isysroot "$SDK" -O2 -F $FW -c py/pybridge.c -o "$B/pybridge.o"
-    $SW -parse-as-library App.swift AVMerge.swift $LOCAL "$B/Config.swift" -import-objc-header py/pybridge.h "$B/pybridge.o" \
+    $SW -parse-as-library App.swift AVMerge.swift Transfer.swift $LOCAL "$B/Config.swift" -import-objc-header py/pybridge.h "$B/pybridge.o" \
         -F $FW -Xlinker -weak_framework -Xlinker Python -Xlinker -rpath -Xlinker @executable_path/Frameworks -o "$APP/VideoDownloader"
     ./py/install_python.sh "$APP" "$BID"
 else
-    $SW -parse-as-library App.swift AVMerge.swift $LOCAL "$B/Config.swift" -o "$APP/VideoDownloader"
+    $SW -parse-as-library App.swift AVMerge.swift Transfer.swift $LOCAL "$B/Config.swift" -o "$APP/VideoDownloader"
 fi
 $SW -parse-as-library -application-extension ShareVC.swift -o "$EXT/Share" \
     -Xlinker -e -Xlinker _NSExtensionMain
@@ -60,7 +60,7 @@ import plistlib, sys
 app, ext, bid, name, scheme = sys.argv[1:6]
 common = {
     "CFBundleDevelopmentRegion": "zh_CN", "CFBundleInfoDictionaryVersion": "6.0",
-    "CFBundleShortVersionString": "1.0", "CFBundleVersion": "1",
+    "CFBundleShortVersionString": "1.3", "CFBundleVersion": "3",
     "MinimumOSVersion": "15.0", "CFBundleSupportedPlatforms": ["iPhoneOS"],
     "UIDeviceFamily": [1], "DTPlatformName": "iphoneos",
     "NSAppTransportSecurity": {"NSAllowsArbitraryLoads": True},  # Mac 服务是 http
@@ -74,6 +74,9 @@ plistlib.dump(dict(common,
     UISupportedInterfaceOrientations=["UIInterfaceOrientationPortrait"],
     UIApplicationSceneManifest={"UIApplicationSupportsMultipleScenes": False},
     NSPhotoLibraryAddUsageDescription="下载的视频需要存入相册",
+    NSPhotoLibraryUsageDescription="发送、删除已下载的视频时需要读取相册",
+    UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,   # 「仅音频」存在 文件 App → 我的 iPhone → 视频下载
+    LSApplicationQueriesSchemes=["weixin", "mqq", "dingtalk"],
     NSLocalNetworkUsageDescription="在家时通过局域网连接 Mac 上的下载服务",
 ), open(app + "/Info.plist", "wb"))
 plistlib.dump(dict(common,

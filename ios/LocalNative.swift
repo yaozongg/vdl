@@ -15,10 +15,14 @@ enum Local {
         let size: Double
         let headers: [String: String]
     }
-    struct Item { let title: String; let variants: [Variant] }
+    struct Item {
+        let title: String
+        let variants: [Variant]
+        var audioSize: Double = 0
+    }
 
     private static let lock = NSLock()
-    private static var cache: [String: Item] = [:]
+    private static var cache: [String: (Date, Item)] = [:]   // 下载地址会过期，30 分钟后重新解析
 
     static func warmUp() {}
 
@@ -101,12 +105,32 @@ enum Local {
                 let video = item["video"] as? [String: Any] ?? [:]
                 guard let uri = (video["play_addr"] as? [String: Any])?["uri"] as? String else { continue }
                 let title = (item["desc"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "douyin"
-                func variant(_ label: String, _ ratios: [String]) -> Variant {
-                    Variant(label: label, video: ratios.compactMap { URL(string: "https://aweme.snssdk.com/aweme/v1/play/?video_id=\(uri)&ratio=\($0)&line=0") },
-                            audio: [], size: 0, headers: ["User-Agent": mobileUA])
+                func play(_ r: String) -> URL { URL(string: "https://aweme.snssdk.com/aweme/v1/play/?video_id=\(uri)&ratio=\(r)&line=0")! }
+                // 各档真实大小：只请求第 1 个字节，看 Content-Range 里的总长
+                let sizes = await withTaskGroup(of: (String, Double).self) { g -> [String: Double] in
+                    for r in ["1080p", "720p", "540p", "360p"] {
+                        g.addTask {
+                            var q = URLRequest(url: play(r), timeoutInterval: 8)
+                            q.setValue(mobileUA, forHTTPHeaderField: "User-Agent")
+                            q.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+                            guard let (_, resp) = try? await session.data(for: q),
+                                  let cr = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Range"),
+                                  let n = Double(cr.split(separator: "/").last ?? "") else { return (r, 0) }
+                            return (r, n)
+                        }
+                    }
+                    var out: [String: Double] = [:]
+                    for await (r, n) in g { out[r] = n }
+                    return out
                 }
-                return Item(title: title, variants: [variant("原画 1080p", ["1080p", "720p"]), variant("720p", ["720p", "540p"]),
-                                                  variant("480p", ["540p", "360p"])])
+                var seen = Set<Double>()
+                let variants = [("原画 1080p", ["1080p", "720p"]), ("720p", ["720p", "540p"]), ("540p", ["540p", "360p"]), ("360p", ["360p"])]
+                    .compactMap { label, ratios -> Variant? in
+                        let n = sizes[ratios[0]] ?? 0
+                        if n > 0, !seen.insert(n).inserted { return nil }   // 没有这一档时服务器给同一个文件
+                        return Variant(label: label, video: ratios.map(play), audio: [], size: n, headers: ["User-Agent": mobileUA])
+                    }
+                return Item(title: title, variants: variants)
             }
         }
         throw Msg("抖音解析失败（作品可能已删除或设为私密）")
@@ -207,14 +231,28 @@ enum Local {
             return Variant(label: "\(side)p", video: urls(v), audio: audio.map(urls) ?? [],
                            size: (Double(v["bandwidth"] as? Int ?? 0) + abw) / 8 * dur, headers: headers)
         }
-        return Item(title: title, variants: variants)
+        return Item(title: title, variants: variants, audioSize: abw / 8 * dur)
     }
 
     // MARK: 对外接口（和完整版 LocalPy.swift 一样）
 
-    static func options(_ text: String) async throws -> (String, [String]) {
+    static func options(_ text: String) async throws -> Offer {
         guard let link = extractLink(text) else { throw Msg("没有找到链接，请先复制分享链接") }
         let url = normalize(await resolve(link))
+        let item = try await parse(url)
+        let labels = item.variants.enumerated().map { i, v -> String in
+            let l = i == 0 && !v.label.hasPrefix("原画") ? "原画 " + v.label : v.label
+            return v.size > 0 ? l + " · 约 \(max(1, Int((v.size / 1e6).rounded())))MB" : l
+        }
+        var audio: String?
+        if let v = item.variants.first, !v.audio.isEmpty {
+            audio = "仅音频 M4A" + (item.audioSize > 0 ? " · 约 \(max(1, Int((item.audioSize / 1e6).rounded())))MB" : "")
+        }
+        return Offer(url: url, options: labels, audio: audio)
+    }
+
+    private static func parse(_ url: String) async throws -> Item {
+        if let (t, c) = lock.withLock({ cache[url] }), Date().timeIntervalSince(t) < 1800 { return c }
         let host = URL(string: url)?.host ?? ""
         let item: Item
         if url.hasPrefix("https://www.douyin.com/video/") { item = try await douyin(url) }
@@ -222,96 +260,29 @@ enum Local {
         else if host.hasSuffix("bilibili.com") { item = try await bilibili(url) }
         else { throw Msg("这个版本在手机上只能下抖音、小红书、B站") }
         guard !item.variants.isEmpty else { throw Msg("没有解析到可下载的视频") }
-        lock.withLock { cache[url] = item }
-        let labels = item.variants.enumerated().map { i, v -> String in
-            let l = i == 0 && !v.label.hasPrefix("原画") ? "原画 " + v.label : v.label
-            return v.size > 0 ? l + " · 约 \(max(1, Int((v.size / 1e6).rounded())))MB" : l
-        }
-        return (url, labels)
+        lock.withLock { cache[url] = (Date(), item) }
+        return item
     }
 
-    static func download(_ url: String, _ label: String, progress: @escaping (String) -> Void) async throws -> (String, URL) {
-        let cached = lock.withLock { cache[url] }
-        let item: Item
-        if let cached { item = cached } else { _ = try await options(url); item = lock.withLock { cache[url]! } }
+    /// 暂停由 Task 取消完成，这里不用做事
+    static func cancel(_ id: UUID) {}
+
+    /// 下载（同一个 id 再调用 = 断点续传），返回 (标题, 成品文件)
+    static func download(_ url: String, _ label: String, audio: Bool, id: UUID,
+                         progress: @escaping (String) -> Void) async throws -> (String, URL) {
+        let item = try await parse(url)
         let key = label.components(separatedBy: " ·").first!.replacingOccurrences(of: "原画 ", with: "")
         guard let v = item.variants.first(where: { $0.label.replacingOccurrences(of: "原画 ", with: "") == key }) ?? item.variants.first
         else { throw Msg("找不到这个清晰度") }
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dl-" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        do {
-            let vf = dir.appendingPathComponent(v.audio.isEmpty ? "video.mp4" : "part0.mp4")
-            try await fetch(v.video, v.headers, to: vf) { p in progress("\(Int(p * (v.audio.isEmpty ? 99 : 90)))%") }
-            guard !v.audio.isEmpty else { return (item.title, vf) }
-            let af = dir.appendingPathComponent("part1.m4a")
-            try await fetch(v.audio, v.headers, to: af) { p in progress("\(90 + Int(p * 9))%") }
-            progress("合并音视频")
-            let out = dir.appendingPathComponent("video.mp4")
-            try await mergeAV([vf, af], to: out)
-            try? FileManager.default.removeItem(at: vf); try? FileManager.default.removeItem(at: af)
-            return (item.title, out)
-        } catch {
-            try? FileManager.default.removeItem(at: dir)
-            throw error
+        let plan: Plan
+        if audio {
+            guard !v.audio.isEmpty else { throw Msg("这个视频不能单独下载音频") }
+            plan = Plan(title: item.title, parts: [v.audio], exts: ["m4a"], headers: v.headers)
+        } else if v.audio.isEmpty {
+            plan = Plan(title: item.title, parts: [v.video], exts: ["mp4"], headers: v.headers)
+        } else {
+            plan = Plan(title: item.title, parts: [v.video, v.audio], exts: ["mp4", "m4a"], headers: v.headers)
         }
-    }
-
-    /// 依次尝试主地址和备用地址
-    private static func fetch(_ urls: [URL], _ headers: [String: String], to dest: URL, progress: @escaping (Double) -> Void) async throws {
-        var last: Error = Msg("没有下载地址")
-        for u in urls {
-            do { try await Fetcher(progress).run(u, headers, to: dest); return } catch { last = error }
-        }
-        throw last
-    }
-}
-
-/// 带进度的文件下载
-private final class Fetcher: NSObject, URLSessionDownloadDelegate {
-    private var cont: CheckedContinuation<Void, Error>?
-    private var dest: URL!
-    private let progress: (Double) -> Void
-    private var session: URLSession!
-
-    init(_ progress: @escaping (Double) -> Void) {
-        self.progress = progress
-        super.init()
-        session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
-    }
-
-    func run(_ url: URL, _ headers: [String: String], to dest: URL) async throws {
-        self.dest = dest
-        var r = URLRequest(url: url, timeoutInterval: 30)
-        for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
-        defer { session.finishTasksAndInvalidate() }
-        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-            cont = c
-            session.downloadTask(with: r).resume()
-        }
-    }
-
-    func urlSession(_ s: URLSession, downloadTask t: URLSessionDownloadTask, didWriteData _: Int64,
-                    totalBytesWritten w: Int64, totalBytesExpectedToWrite total: Int64) {
-        if total > 0 { progress(Double(w) / Double(total)) }
-    }
-
-    func urlSession(_ s: URLSession, downloadTask t: URLSessionDownloadTask, didFinishDownloadingTo loc: URL) {
-        let resp = t.response as? HTTPURLResponse
-        let type = resp?.value(forHTTPHeaderField: "Content-Type") ?? ""
-        guard let code = resp?.statusCode, (200..<300).contains(code), !type.contains("text/html"), !type.contains("json") else {
-            cont?.resume(throwing: Msg("下载失败（HTTP \(resp?.statusCode ?? 0)）")); cont = nil; return
-        }
-        do {
-            try? FileManager.default.removeItem(at: dest)
-            try FileManager.default.moveItem(at: loc, to: dest)
-            cont?.resume()
-        } catch {
-            cont?.resume(throwing: error)
-        }
-        cont = nil
-    }
-
-    func urlSession(_ s: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let error { cont?.resume(throwing: error); cont = nil }
+        return (item.title, try await runPlan(plan, dir: jobDir(id), progress: progress))
     }
 }

@@ -40,6 +40,15 @@
 
 设置里可以关掉「优先在手机本机下载」，改为全部交给 Mac。
 
+**手机 App 的操作**（安卓、iPhone 相同）：
+
+- **先选再下**：解析后选「视频 MP4」或「仅音频」，清晰度带预估大小，默认 720p（不默认原画），点「下载」才开始
+- **暂停 / 继续**：点一下下载中的任务暂停，再点从断点接着下；App 被关掉后任务变成「已暂停」，可继续
+- **长按或左右滑**：播放、发送、删除视频（相册里的文件一起删除）、删除记录（保留文件）
+- **发送**：安卓依次为 微信好友、朋友圈、视频号、抖音、快手、小红书、B站、钉钉、企业微信、飞书、QQ、微博、更多（只显示装了的）；朋友圈、视频号、B站不接收别的 App 发来的视频，会打开对应 App 并提示从相册选。iPhone 用系统分享面板
+- **顶部状态**：第一行是手机当前网络（Wi-Fi / 移动数据 / VPN，下载都直连平台），第二行是 Mac 备用的连接方式（局域网 / VPN / Tailscale / 未连接）
+- 本机失败转给 Mac 的任务，记录里会写明原因
+
 **给朋友用的安卓独立版**：`VDL_STANDALONE=1 gradle assembleRelease`，只在手机本机下载，没有 Mac 地址、令牌等设置，装好就能用（可与自用版同时安装）。微信会把 `.apk` 改名为 `.apk.1`：让对方「用其他应用打开 → 安装器」，或在文件管理里去掉 `.1`。
 
 ### 安装
@@ -69,7 +78,7 @@ VARIANT=cn ios/build.sh      # 国内版 → VideoDownloader-CN.ipa
 
 - **Mac App**：Dock 上的小窗口，打开时自动读取剪贴板里的链接，选清晰度后下载；支持把链接拖进窗口
 - **iPhone 快捷指令**：在 App 里「分享 → 视频下载」，弹出带预估大小的清晰度菜单（如「720p · 约 65MB」），Mac 后台下载后存入相册
-- **清晰度**：原画 / 1080p / 720p / 480p / 压缩（用 Mac 硬件编码压到 540p，约 4MB/分钟，适合发微信）
+- **清晰度**：原画 / 1080p / 720p / 480p / 360p（手机 App）/ 仅音频（手机 App）/ 压缩（用 Mac 硬件编码压到 540p，约 4MB/分钟，适合发微信）
 - **终端命令**：`vdl <链接>`，不带参数时读剪贴板
 - 自动展开短链（v.douyin.com、xhslink.com、b23.tv 等），分享文字里夹着链接也能识别
 - 优先下载 H.264 + AAC，iOS 相册可以直接保存
@@ -108,6 +117,8 @@ cd ~/vdl-server && ./install.sh
 | `app/` | Mac App（SwiftUI），`build.sh` 编译 |
 | `ios/` | iPhone App（SwiftUI + 分享扩展），`build.sh` 编译成 IPA；`PUBLIC=1` 编译不含令牌的发布版 |
 | `android/` | 安卓 App（Kotlin + Jetpack Compose），`gradle assembleRelease`；`VDL_PUBLIC=1` 编译发布版 |
+| `ios/Transfer.swift` | iPhone 可暂停、断点续传的下载器（两个版本共用） |
+| `android/.../Media.kt` | 安卓已下载视频的播放、发送、相册查找 |
 | `ios/py/` | iPhone 完整版内置 Python 的桥接（C）、入口脚本和打包脚本 |
 | `phone/vdl_local.py` | 手机本机下载逻辑（iPhone 内置 Python 和 a-Shell 共用） |
 | `shortcut/build_local.py` | 生成 a-Shell 快捷指令「视频下载-本机」（备用方案） |

@@ -56,43 +56,61 @@ enum Local {
     /// 启动 App 时不加载 Python（第一次解析链接时才加载），避免影响启动
     static func warmUp() {}
 
-    /// 解析链接 → (规范化后的链接, 清晰度菜单)。压缩不在手机上做，交给 Mac
-    static func options(_ text: String) async throws -> (String, [String]) {
+    /// 解析链接 → 清晰度菜单（压缩不在手机上做，交给 Mac）
+    static func options(_ text: String) async throws -> Offer {
         let j = try await call("options", text)
         let opts = (j["options"] as? [String] ?? []).filter { !$0.hasPrefix("压缩") }
         guard let url = j["url"] as? String, !opts.isEmpty else { throw Msg("没有解析到可下载的视频") }
-        return (url, opts)
+        return Offer(url: url, options: opts, audio: j["audio"] as? String)
     }
 
-    /// 下载到临时目录并合并成 mp4，返回 (标题, 文件)
-    static func download(_ url: String, _ label: String, progress: @escaping (String) -> Void) async throws -> (String, URL) {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dl-" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let arg = String(decoding: try JSONSerialization.data(withJSONObject: ["url": url, "label": label, "dir": dir.path]), as: UTF8.self)
+    /// 暂停：通知 Python 那边停下（直接下载的部分由 Task 取消停下）
+    static func cancel(_ id: UUID) {
+        Task { _ = try? await call("cancel", id.uuidString) }
+    }
+
+    private static func json(_ o: [String: Any]) -> String {
+        String(decoding: (try? JSONSerialization.data(withJSONObject: o)) ?? Data(), as: UTF8.self)
+    }
+
+    /// 下载（同一个 id 再调用 = 断点续传），返回 (标题, 成品文件)
+    static func download(_ url: String, _ label: String, audio: Bool, id: UUID,
+                         progress: @escaping (String) -> Void) async throws -> (String, URL) {
+        let dir = jobDir(id)
+        let arg: [String: Any] = ["url": url, "label": label, "audio": audio, "dir": dir.path, "id": id.uuidString]
+        let p = try await call("plan", json(arg))
+        try Task.checkCancellation()
+        let title = p["title"] as? String ?? "video"
+        if p["direct"] as? Bool == true, let parts = p["parts"] as? [[String: Any]] {
+            // 普通 HTTP 地址：Swift 下载，支持暂停和断点续传
+            let plan = Plan(title: title,
+                            parts: parts.map { ($0["urls"] as? [String] ?? []).compactMap(URL.init) },
+                            exts: parts.map { $0["ext"] as? String ?? "mp4" },
+                            headers: p["headers"] as? [String: String] ?? [:])
+            return (title, try await runPlan(plan, dir: dir, progress: progress))
+        }
+        // 分片格式（m3u8 等）：交给 yt-dlp
         let poll = Task {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 700_000_000)
-                if let p = (try? await call("progress", ""))?["progress"] as? String, !p.isEmpty { progress(p) }
+                if let s = (try? await call("progress", id.uuidString))?["progress"] as? String, !s.isEmpty { progress(s) }
             }
         }
         defer { poll.cancel() }
         let r: [String: Any]
-        do { r = try await call("download", arg) } catch {
-            try? FileManager.default.removeItem(at: dir); throw error
+        do { r = try await call("download", json(arg)) } catch {
+            if Task.isCancelled || (error as? Msg)?.text == "已暂停" { throw CancellationError() }
+            throw error
         }
         poll.cancel()
         let files = (r["files"] as? [String] ?? []).map { URL(fileURLWithPath: $0) }
-        let title = r["title"] as? String ?? "video"
         guard !files.isEmpty else { throw Msg("下载失败：没有生成文件") }
-        if files.count == 1, ["mp4", "mov", "m4v"].contains(files[0].pathExtension.lowercased()) {
-            return (title, files[0])
-        }
+        if files.count == 1 { return (title, files[0]) }
         progress("合并音视频")
         let out = dir.appendingPathComponent("video.mp4")
-        try await merge(files, to: out)
+        try? FileManager.default.removeItem(at: out)
+        try await mergeAV(files, to: out)
         for f in files { try? FileManager.default.removeItem(at: f) }
         return (title, out)
     }
-
-    static func merge(_ files: [URL], to out: URL) async throws { try await mergeAV(files, to: out) }
 }

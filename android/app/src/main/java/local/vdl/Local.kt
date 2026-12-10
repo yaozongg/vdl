@@ -11,10 +11,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
@@ -207,7 +209,26 @@ object Local {
             ?: fmts.maxWithOrNull(score)?.let { listOf(it) }
     }
 
-    data class Prepared(val url: String, val options: List<String>, val duration: Double)
+    /** options：清晰度菜单（高到低，带预估大小）；audio：「仅音频」的说明，null = 这个平台不支持 */
+    data class Prepared(val url: String, val options: List<String>, val duration: Double, val audio: String? = null)
+
+    private fun douyinPlay(uri: String, ratio: String) = "https://aweme.snssdk.com/aweme/v1/play/?video_id=$uri&ratio=$ratio&line=0"
+
+    /** 抖音各清晰度的真实大小（HEAD 请求，拿不到就不显示） */
+    private suspend fun douyinSizes(uri: String): Map<String, Long> = coroutineScope {
+        listOf("1080p", "720p", "540p", "360p").map { r ->
+            async(Dispatchers.IO) {
+                r to runCatching {
+                    val c = URL(douyinPlay(uri, r)).openConnection() as HttpURLConnection
+                    try {
+                        c.requestMethod = "HEAD"; c.setRequestProperty("User-Agent", MOBILE_UA)
+                        c.connectTimeout = 6000; c.readTimeout = 6000
+                        if (c.responseCode == 200 && c.contentType?.contains("video") == true) c.contentLengthLong else 0L
+                    } finally { c.disconnect() }
+                }.getOrDefault(0L)
+            }
+        }.awaitAll().toMap()
+    }
 
     /** 解析链接，返回清晰度菜单（带预估大小） */
     suspend fun options(ctx: Context, text: String): Prepared = withContext(Dispatchers.IO) {
@@ -216,7 +237,16 @@ object Local {
         if (isDouyin(url)) {
             val item = douyinItem(url)
             val dur = item.optJSONObject("video")?.optDouble("duration", 0.0)?.div(1000) ?: 0.0
-            return@withContext Prepared(url, listOf("原画 1080p", "720p", "480p"), dur)
+            val uri = item.optJSONObject("video")?.optJSONObject("play_addr")?.optString("uri").orEmpty()
+            val sizes = if (uri.isNotEmpty()) douyinSizes(uri) else emptyMap()
+            val out = mutableListOf<String>()
+            val seen = HashSet<Long>()
+            for ((label, r) in listOf("原画 1080p" to "1080p", "720p" to "720p", "540p" to "540p", "360p" to "360p")) {
+                val n = sizes[r] ?: 0L
+                if (n > 0 && !seen.add(n)) continue   // 没有这一档时服务器会给同一个文件
+                out += label + (if (n > 0) " · " + mb(n.toDouble()) else "")
+            }
+            return@withContext Prepared(url, out, dur)
         }
         val j = info(ctx, url)
         val dur = j.optDouble("duration", 0.0)
@@ -224,39 +254,78 @@ object Local {
         val fmts = (0 until fa.length()).map { fa.getJSONObject(it) }
         val out = mutableListOf<String>()
         val seen = HashSet<Int>()
-        for ((q, cap) in listOf("best" to null, "1080" to 1080, "720" to 720, "480" to 480)) {
+        for ((q, cap) in listOf("best" to null, "1080" to 1080, "720" to 720, "480" to 480, "360" to 360)) {
             val parts = pick(capFormats(fmts, cap)) ?: continue
             val h = parts.maxOf { shortSide(it) }
             if (h == 0 || !seen.add(h)) continue
             val size = parts.sumOf { fsize(it, dur) }
             out += (if (q == "best") "原画 ${h}p" else "${h}p") + (if (size > 0) " · " + mb(size) else "")
         }
-        Prepared(url, out.ifEmpty { listOf("原画") }, dur)
+        val a = fmts.filter { hasAudio(it) && !hasVideo(it) }.maxByOrNull { it.optDouble("abr", it.optDouble("tbr", 0.0)) }
+        val audio = a?.let { "仅音频 " + (if (it.optString("ext") == "m4a") "M4A" else it.optString("ext").uppercase()) +
+                (fsize(it, dur).takeIf { n -> n > 0 }?.let { n -> " · " + mb(n) } ?: "") }
+        Prepared(url, out.ifEmpty { listOf("原画") }, dur, audio)
     }
 
     fun capOf(label: String): Int? {
         if (label.startsWith("原画")) return null
         val h = Regex("(\\d+)p").find(label)?.groupValues?.get(1)?.toInt() ?: return null
-        return listOf(480, 720, 1080).firstOrNull { h <= it }
+        return listOf(360, 480, 720, 1080).firstOrNull { h <= it }
     }
 
-    /** 下载并存入相册，返回标题 */
-    suspend fun download(ctx: Context, url: String, label: String, progress: (String) -> Unit): String = withContext(Dispatchers.IO) {
+    fun jobDir(ctx: Context, jobId: String) = File(ctx.cacheDir, "dl/$jobId")
+
+    /** 暂停：结束 yt-dlp 进程（协程那边会被取消），已下的部分留在 jobDir，继续时接着下 */
+    fun stop(jobId: String) { runCatching { YoutubeDL.getInstance().destroyProcessById(jobId) } }
+
+    /** 下载并存入相册，返回 (标题, 相册 uri)。同一个 jobId 再调用 = 断点续传 */
+    suspend fun download(ctx: Context, url: String, label: String, audio: Boolean, jobId: String,
+                         progress: (String) -> Unit): Pair<String, String> = withContext(Dispatchers.IO) {
         val cap = capOf(label)
+        val dir = jobDir(ctx, jobId).apply { mkdirs() }
         if (isDouyin(url)) {
             val item = douyinItem(url)
             val uri = item.getJSONObject("video").getJSONObject("play_addr").getString("uri")
-            val ratios = when (cap) { 720 -> listOf("720p", "540p"); 480 -> listOf("540p", "360p"); else -> listOf("1080p", "720p") }
             val title = item.optString("desc").ifBlank { "douyin" }
+            val f = File(dir, "douyin.mp4")
+            val rf = File(dir, "ratio")
+            // 续传必须用同一档清晰度
+            val ratios = if (rf.exists() && f.length() > 0) listOf(rf.readText())
+                else when (cap) { 360 -> listOf("360p", "540p"); 480 -> listOf("540p", "360p"); 720 -> listOf("720p", "540p"); else -> listOf("1080p", "720p") }
             var last: Exception? = null
             for (r in ratios) {
-                val c = URL("https://aweme.snssdk.com/aweme/v1/play/?video_id=$uri&ratio=$r&line=0").openConnection() as HttpURLConnection
+                val c = URL(douyinPlay(uri, r)).openConnection() as HttpURLConnection
                 try {
+                    val have = if (f.exists()) f.length() else 0L
                     c.setRequestProperty("User-Agent", MOBILE_UA)
+                    if (have > 0) c.setRequestProperty("Range", "bytes=$have-")
                     c.connectTimeout = 10000; c.readTimeout = 30000
-                    if (c.contentType?.contains("video") != true) throw ApiException("不是视频")
-                    c.inputStream.use { saveToGallery(ctx, title, it, c.contentLengthLong) { p -> progress("${(p * 100).toInt()}%") } }
-                    return@withContext title
+                    if (c.responseCode != 416) {
+                        if (c.contentType?.contains("video") != true) throw ApiException("不是视频")
+                        rf.writeText(r)
+                        val append = c.responseCode == 206
+                        val total = (if (append) have else 0L) + c.contentLengthLong
+                        var got = if (append) have else 0L
+                        c.inputStream.use { inp ->
+                            FileOutputStream(f, append).use { out ->
+                                val buf = ByteArray(1 shl 16)
+                                var lastP = 0L
+                                while (true) {
+                                    coroutineContext.ensureActive()
+                                    val n = inp.read(buf)
+                                    if (n < 0) break
+                                    out.write(buf, 0, n); got += n
+                                    if (total > 0 && got - lastP > 256 * 1024) { lastP = got; progress("${(got * 100 / total).toInt().coerceIn(0, 99)}%") }
+                                }
+                            }
+                        }
+                    }
+                    progress("存入相册")
+                    val saved = f.inputStream().use { saveToGallery(ctx, title, it, f.length(), "mp4") {} }
+                    dir.deleteRecursively()
+                    return@withContext title to saved
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     last = e
                 } finally {
@@ -268,40 +337,51 @@ object Local {
         val j = info(ctx, url)
         val fa = j.optJSONArray("formats") ?: JSONArray()
         val capped = JSONArray().apply { capFormats((0 until fa.length()).map { fa.getJSONObject(it) }, cap).forEach { put(it) } }
-        val dir = File(ctx.cacheDir, "dl").apply { deleteRecursively(); mkdirs() }
         val jf = File(dir, "info.json")
-        jf.writeText(JSONObject(j.toString()).put("formats", capped).toString())
+        jf.writeText(JSONObject(j.toString()).put("formats", if (audio) fa else capped).toString())
+        val base = if (audio) "audio" else "video"
         var stream = 0; var last = 0f
         val req = YoutubeDLRequest(emptyList()).apply {
             addOption("--load-info-json", jf.absolutePath)
-            addOption("-f", FORMAT); addOption("--merge-output-format", "mp4")
-            addOption("-o", File(dir, "video.%(ext)s").absolutePath)
-            addOption("-N", "4"); addOption("--no-warnings"); addOption("--socket-timeout", "15")
+            if (audio) addOption("-f", "ba[ext=m4a]/ba")
+            else { addOption("-f", FORMAT); addOption("--merge-output-format", "mp4") }
+            addOption("-o", File(dir, "$base.%(ext)s").absolutePath)
+            addOption("--continue"); addOption("-N", "4"); addOption("--no-warnings"); addOption("--socket-timeout", "15")
         }
-        YoutubeDL.getInstance().execute(req, null) { p, _, _ ->
-            if (p + 50 < last) stream++  // 视频下完开始下音频
-            last = p
-            val done = if (stream == 0) p * 0.9f else 90 + p * 0.1f
-            progress("${done.toInt().coerceIn(0, 99)}%")
+        coroutineContext.ensureActive()
+        try {
+            YoutubeDL.getInstance().execute(req, jobId) { p, _, _ ->
+                if (p + 50 < last) stream++  // 视频下完开始下音频
+                last = p
+                val done = if (audio) p else if (stream == 0) p * 0.9f else 90 + p * 0.1f
+                progress("${done.toInt().coerceIn(0, 99)}%")
+            }
+        } catch (e: YoutubeDL.CanceledException) {
+            throw kotlinx.coroutines.CancellationException("已暂停")
         }
-        val file = File(dir, "video.mp4").takeIf { it.exists() } ?: throw ApiException("下载失败：没有生成 mp4 文件")
+        coroutineContext.ensureActive()
+        val file = dir.listFiles()?.firstOrNull { it.name.startsWith("$base.") && !it.name.endsWith(".part") && !it.name.contains(".f") }
+            ?: throw ApiException("下载失败：没有生成文件")
         val title = j.optString("title").ifBlank { j.optString("id", "video") }
         progress("存入相册")
-        file.inputStream().use { saveToGallery(ctx, title, it, file.length()) {} }
+        val saved = file.inputStream().use { saveToGallery(ctx, title, it, file.length(), file.extension) {} }
         dir.deleteRecursively()
-        title
+        title to saved
     }
 
-    fun saveToGallery(ctx: Context, title: String, input: InputStream, total: Long, progress: (Float) -> Unit) {
-        val name = title.take(60).replace(Regex("[/\\\\:*?\"<>|\\n\\r\\t#]"), "_").trim().ifEmpty { "video" } + ".mp4"
+    /** 存入相册（视频 → Movies/视频下载，音频 → Music/视频下载），返回 uri */
+    fun saveToGallery(ctx: Context, title: String, input: InputStream, total: Long, ext: String, progress: (Float) -> Unit): String {
+        val isAudio = ext != "mp4"
+        val name = title.take(60).replace(Regex("[/\\\\:*?\"<>|\\n\\r\\t#]"), "_").trim().ifEmpty { "video" } + "." + ext
         val cr = ctx.contentResolver
         val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, name)
-            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/视频下载")
-            put(MediaStore.Video.Media.IS_PENDING, 1)
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, when (ext) { "mp4" -> "video/mp4"; "m4a" -> "audio/mp4"; "mp3" -> "audio/mpeg"; else -> "audio/$ext" })
+            put(MediaStore.MediaColumns.RELATIVE_PATH, (if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES) + "/视频下载")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
-        val uri = cr.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: throw ApiException("无法写入相册")
+        val coll = if (isAudio) MediaStore.Audio.Media.EXTERNAL_CONTENT_URI else MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        val uri = cr.insert(coll, values) ?: throw ApiException("无法写入相册")
         try {
             cr.openOutputStream(uri)!!.use { out ->
                 val buf = ByteArray(1 shl 16)
@@ -314,12 +394,13 @@ object Local {
                     if (total > 0 && got - lastP > 512 * 1024) { lastP = got; progress(got.toFloat() / total) }
                 }
             }
-            values.clear(); values.put(MediaStore.Video.Media.IS_PENDING, 0)
+            values.clear(); values.put(MediaStore.MediaColumns.IS_PENDING, 0)
             cr.update(uri, values, null, null)
         } catch (e: Exception) {
             cr.delete(uri, null, null)
             throw e
         }
+        return uri.toString()
     }
 
     fun friendly(e: Throwable): String {

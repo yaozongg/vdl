@@ -17,6 +17,8 @@ android/.gradle/
 android/.kotlin/
 android/build/
 android/app/build/
-ios/build/
+ios/build*/
+ios-tools/
 ios/.lan_ip
 dist/
+tools/ls_*.pem

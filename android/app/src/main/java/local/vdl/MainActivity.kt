@@ -60,6 +60,7 @@ data class Job(
     val platform: String,
     val title: String = "",
     val state: JobState = JobState.Waiting(""),
+    val engine: String = "",   // 本机 / Mac
 )
 
 class Model(app: Application) : AndroidViewModel(app) {
@@ -85,16 +86,28 @@ class Model(app: Application) : AndroidViewModel(app) {
             for (i in 0 until a.length()) {
                 val o = a.getJSONObject(i)
                 jobs.add(Job(o.getString("id"), o.getString("link"), o.getString("quality"), o.getString("platform"),
-                    o.optString("title"), if (o.optBoolean("ok")) JobState.Saved else JobState.Failed(o.optString("err"))))
+                    o.optString("title"), if (o.optBoolean("ok")) JobState.Saved else JobState.Failed(o.optString("err")),
+                    o.optString("engine")))
             }
         }
+        // 后台准备本机下载引擎（首次要解压 Python），顺便按需更新 yt-dlp
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { Local.init(app) }
+            Local.maybeUpdate(app)
+        }
     }
+
+    var localFirst by mutableStateOf(prefs.getBoolean("localFirst", true))
+        private set
+    fun saveLocalFirst(v: Boolean) { localFirst = v; prefs.edit().putBoolean("localFirst", v).apply() }
+    var optionsFrom by mutableStateOf("")   // 当前菜单来自 本机 / Mac
+    private var prepared: Local.Prepared? = null
 
     private fun persist() {
         val a = JSONArray()
         jobs.filter { it.state is JobState.Saved || it.state is JobState.Failed }.take(50).forEach {
             a.put(JSONObject().put("id", it.id).put("link", it.link).put("quality", it.quality).put("platform", it.platform)
-                .put("title", it.title).put("ok", it.state is JobState.Saved).put("err", (it.state as? JobState.Failed)?.msg ?: ""))
+                .put("title", it.title).put("engine", it.engine).put("ok", it.state is JobState.Saved).put("err", (it.state as? JobState.Failed)?.msg ?: ""))
         }
         prefs.edit().putString("history", a.toString()).apply()
     }
@@ -122,25 +135,76 @@ class Model(app: Application) : AndroidViewModel(app) {
         }
         loading = true; error = null; options = emptyList()
         viewModelScope.launch {
+            val errs = mutableListOf<String>()
             try {
-                val r = Api.text("/options", listOf("url" to text), 90000)
-                online = true
-                if (r.startsWith("错误")) error = r.removePrefix("错误：")
-                else { options = r.lines().filter { it.isNotBlank() }; optionsFor = text }
-            } catch (e: Exception) {
-                error = friendly(e)
+                for (engine in if (localFirst) listOf("本机", "Mac") else listOf("Mac", "本机")) {
+                    try {
+                        if (engine == "本机") {
+                            val p = Local.options(getApplication(), text)
+                            prepared = p
+                            options = p.options
+                            addMacCompress(p.duration)
+                        } else {
+                            val r = Api.text("/options", listOf("url" to text), 90000)
+                            online = true
+                            if (r.startsWith("错误")) throw ApiException(r.removePrefix("错误："))
+                            options = r.lines().filter { it.isNotBlank() }
+                        }
+                        optionsFor = text; optionsFrom = engine
+                        return@launch
+                    } catch (e: Exception) {
+                        errs += "$engine：" + (if (engine == "本机") Local.friendly(e) else friendly(e))
+                    }
+                }
+                error = errs.joinToString("\n")
             } finally {
                 loading = false
             }
         }
     }
 
+    /** 本机菜单里追加「压缩」：压缩交给 Mac 的硬件编码（手机上压缩又慢又费电） */
+    private fun addMacCompress(dur: Double) {
+        viewModelScope.launch {
+            if (Api.discover() != null) {
+                online = true
+                val size = if (dur > 0) " · 约 ${maxOf(1, Math.round(dur * 564000 / 8 / 1e6))}MB" else ""
+                if (options.isNotEmpty() && options.none { it.startsWith("压缩") }) options = options + "压缩 540p$size（Mac 压缩）"
+            }
+        }
+    }
+
     fun start(quality: String) {
         val text = optionsFor
-        val job = Job(link = text, quality = quality, platform = platformName(text))
+        val useLocal = optionsFrom == "本机" && !quality.startsWith("压缩")
+        val job = Job(link = text, quality = quality, platform = platformName(text), engine = if (useLocal) "本机" else "Mac")
         jobs.add(0, job)
         options = emptyList(); input = ""
+        val p = prepared
         viewModelScope.launch {
+            if (useLocal && p != null) {
+                try {
+                    val title = Local.download(getApplication(), p.url, quality) { s ->
+                        viewModelScope.launch { update(job.id) { it.copy(state = JobState.Waiting(s)) } }
+                    }
+                    update(job.id) { it.copy(title = title, state = JobState.Saved) }
+                    notify("✅ 已保存到相册", title)
+                    persist(); return@launch
+                } catch (e: Exception) {
+                    val m = Local.friendly(e)
+                    if (Api.discover() == null) {
+                        update(job.id) { it.copy(state = JobState.Failed("本机下载失败：$m")) }
+                        notify("下载失败", m); persist(); return@launch
+                    }
+                    update(job.id) { it.copy(engine = "Mac", state = JobState.Waiting("本机失败，改用 Mac")) }
+                }
+            }
+            macDownload(job, text, quality)
+            persist()
+        }
+    }
+
+    private suspend fun macDownload(job: Job, text: String, quality: String) {
             try {
                 val jid = Api.text("/start", listOf("q" to quality, "url" to text))
                 var st = "pending"
@@ -161,8 +225,6 @@ class Model(app: Application) : AndroidViewModel(app) {
                 update(job.id) { it.copy(state = JobState.Failed(m)) }
                 notify("下载失败", m)
             }
-            persist()
-        }
     }
 
     private fun update(id: String, f: (Job) -> Job) {
@@ -302,7 +364,7 @@ fun Screen(m: Model) {
                 }
             } }
             if (m.options.isNotEmpty()) {
-                item { Text("选择清晰度", style = MaterialTheme.typography.titleSmall) }
+                item { Text("选择清晰度（${if (m.optionsFrom == "本机") "手机本机下载" else "Mac 下载"}）", style = MaterialTheme.typography.titleSmall) }
                 items(m.options) { o ->
                     Card(Modifier.fillMaxWidth().clickable { m.start(o) }) {
                         Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -341,9 +403,9 @@ fun JobRow(j: Job) {
             Spacer(Modifier.width(12.dp))
             Column {
                 Text(j.title.ifEmpty { j.platform + " 视频" }, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                val head = "${j.platform} · ${j.quality.substringBefore(" ·")}"
+                val head = listOf(j.platform, j.quality.substringBefore(" ·"), j.engine).filter { it.isNotEmpty() }.joinToString(" · ")
                 val (detail, color) = when (val s = j.state) {
-                    is JobState.Waiting -> "$head · Mac 下载中 ${s.progress}" to MaterialTheme.colorScheme.outline
+                    is JobState.Waiting -> "$head · 下载中 ${s.progress}" to MaterialTheme.colorScheme.outline
                     is JobState.Transferring -> "$head · 传到手机 ${(s.p * 100).toInt()}%" to MaterialTheme.colorScheme.outline
                     JobState.Saved -> "$head · 已存入相册" to MaterialTheme.colorScheme.outline
                     is JobState.Failed -> s.msg to Color.Red
@@ -382,6 +444,14 @@ fun SettingsDialog(m: Model, close: () -> Unit) {
                     }
                 }) { Text("测试连接") }
                 if (result.isNotEmpty()) Text(result)
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 10.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text("优先在手机本机下载")
+                        Text("不经过 Mac，更快也不用 VPN；失败或选「压缩」时自动交给 Mac",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+                    }
+                    Switch(checked = m.localFirst, onCheckedChange = { m.saveLocalFirst(it) })
+                }
             }
         },
         confirmButton = { TextButton(onClick = { m.saveSettings(host, token); close() }) { Text("完成") } },

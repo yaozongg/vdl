@@ -24,7 +24,9 @@ android {
         versionName = "1.0"
         buildConfigField("String", "TOKEN", "\"$token\"")
         buildConfigField("String", "HOSTS", "\"$hosts\"")
+        ndk { abiFilters += listOf("arm64-v8a") }  // 只打包 64 位 ARM，减小体积
     }
+    packaging { jniLibs { useLegacyPackaging = true } }  // yt-dlp/python/ffmpeg 要从 so 目录直接执行
     signingConfigs {
         create("release") {
             storeFile = rootProject.file(ks.getProperty("storeFile", "vdl.keystore"))
@@ -37,7 +39,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.getByName("release")
         }
     }
@@ -58,4 +60,7 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+    // 手机本机跑 yt-dlp（内置 Python、ffmpeg、QuickJS）
+    implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
+    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
 }

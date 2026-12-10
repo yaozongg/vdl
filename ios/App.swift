@@ -167,6 +167,7 @@ struct Job: Identifiable, Codable, Equatable {
     var platform: String
     var state: State = .waiting("")
     var date = Date()
+    var engine: String?   // 本机 / Mac
 }
 
 func platformName(_ s: String) -> String {
@@ -192,6 +193,11 @@ final class Model: ObservableObject {
     @Published var error: String?
     @Published var jobs: [Job] = []
     @Published var online: Bool?
+    @Published var optionsFrom = ""     // 当前清晰度菜单来自 本机 / Mac
+    @Published var localFirst = UserDefaults.standard.object(forKey: "localFirst") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(localFirst, forKey: "localFirst") }
+    }
+    private var localURL = ""
     private var lastPaste = -1
 
     init() {
@@ -199,6 +205,7 @@ final class Model: ObservableObject {
            let j = try? JSONDecoder().decode([Job].self, from: d) {
             jobs = j
         }
+        Local.warmUp()
     }
 
     func persist() {
@@ -239,29 +246,79 @@ final class Model: ObservableObject {
         }
         loading = true; error = nil; options = []
         defer { loading = false }
-        do {
-            let r = try await API.text("/options", [("url", text)], timeout: 90)
-            online = true
-            if r.hasPrefix("错误") {
-                error = r.replacingOccurrences(of: "错误：", with: "")
-            } else {
-                options = r.split(separator: "\n").map(String.init)
-                optionsFor = text
+        var errs: [String] = []
+        for engine in localFirst ? ["本机", "Mac"] : ["Mac", "本机"] {
+            do {
+                if engine == "本机" {
+                    let (u, o) = try await Local.options(text)
+                    localURL = u; options = o
+                    Task { await addMacCompress() }
+                } else {
+                    let r = try await API.text("/options", [("url", text)], timeout: 90)
+                    online = true
+                    if r.hasPrefix("错误") { throw Msg(r.replacingOccurrences(of: "错误：", with: "")) }
+                    options = r.split(separator: "\n").map(String.init)
+                }
+                optionsFor = text; optionsFrom = engine
+                return
+            } catch {
+                errs.append("\(engine)：" + friendly(error))
             }
-        } catch {
-            self.error = friendly(error)
         }
+        self.error = errs.joined(separator: "\n")
+    }
+
+    /// 本机菜单后面追加「压缩」：压缩交给 Mac 的硬件编码
+    private func addMacCompress() async {
+        guard await API.discover() != nil else { online = false; return }
+        online = true
+        if optionsFrom == "本机", !options.isEmpty, !options.contains(where: { $0.hasPrefix("压缩") }) {
+            options.append("压缩 540p（Mac 压缩，适合微信）")
+        }
+    }
+
+    /// 不经过 Mac：交给快捷指令「视频下载-本机」，由 a-Shell 在手机上下载
+    func runLocal() {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? optionsFor : input
+        var c = URLComponents(string: "shortcuts://run-shortcut")!
+        c.queryItems = [URLQueryItem(name: "name", value: "视频下载-本机"),
+                        URLQueryItem(name: "input", value: "text"),
+                        URLQueryItem(name: "text", value: text)]
+        if let u = c.url { UIApplication.shared.open(u) }
     }
 
     func start(_ quality: String) {
         let text = optionsFor
-        let job = Job(link: text, quality: quality, platform: platformName(text))
+        let useLocal = optionsFrom == "本机" && !quality.hasPrefix("压缩")
+        var job = Job(link: text, quality: quality, platform: platformName(text))
+        job.engine = useLocal ? "本机" : "Mac"
         jobs.insert(job, at: 0)
         options = []; input = ""
         let id = job.id
+        let url = localURL
         let bg = UIApplication.shared.beginBackgroundTask(withName: "vdl")
         Task {
             defer { UIApplication.shared.endBackgroundTask(bg) }
+            if useLocal {
+                do {
+                    let (title, file) = try await Local.download(url, quality) { p in
+                        Task { @MainActor in self.update(id) { $0.state = .waiting(p) } }
+                    }
+                    update(id) { $0.title = title; $0.state = .waiting("存入相册") }
+                    try await saveToPhotos(file)
+                    try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+                    update(id) { $0.state = .saved }
+                    notify("✅ 已保存到相册", title)
+                    persist(); return
+                } catch {
+                    let m = friendly(error)
+                    guard await API.discover() != nil else {
+                        update(id) { $0.state = .failed("本机下载失败：" + m) }
+                        notify("下载失败", m); persist(); return
+                    }
+                    update(id) { $0.engine = "Mac"; $0.state = .waiting("本机失败，改用 Mac") }
+                }
+            }
             do {
                 let jid = try await API.text("/start", [("q", quality), ("url", text)])
                 var st = "pending"
@@ -380,10 +437,12 @@ struct ContentView: View {
                     Section { HStack { ProgressView(); Text("正在解析…").foregroundColor(.secondary) } }
                 }
                 if let e = m.error {
-                    Section { Label(e, systemImage: "exclamationmark.triangle.fill").foregroundColor(.orange) }
+                    Section {
+                        Label(e, systemImage: "exclamationmark.triangle.fill").foregroundColor(.orange)
+                    }
                 }
                 if !m.options.isEmpty {
-                    Section("选择清晰度") {
+                    Section(m.optionsFrom == "本机" ? "选择清晰度（手机本机下载）" : "选择清晰度（Mac 下载）") {
                         ForEach(m.options, id: \.self) { o in
                             Button { m.start(o) } label: {
                                 HStack {
@@ -457,9 +516,10 @@ struct JobRow: View {
     }
 
     var detail: String {
-        let head = "\(job.platform) · \(job.quality.components(separatedBy: " ·").first ?? job.quality)"
+        let head = [job.platform, job.quality.components(separatedBy: " ·").first ?? job.quality, job.engine ?? ""]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
         switch job.state {
-        case .waiting(let p): return head + " · Mac 下载中 " + p
+        case .waiting(let p): return head + " · 下载中 " + p
         case .transferring(let p): return head + " · 传到手机 \(Int(p * 100))%"
         case .saved: return head + " · 已存入相册"
         case .failed(let e): return e
@@ -494,6 +554,11 @@ struct SettingsView: View {
                         }
                     }
                     if !result.isEmpty { Text(result).font(.callout) }
+                }
+                Section {
+                    Toggle("优先在手机本机下载", isOn: $m.localFirst)
+                } footer: {
+                    Text("本机下载（\(Local.edition)）不经过 Mac，出门不用开 VPN。失败、或选「压缩」时自动交给 Mac。")
                 }
             }
             .navigationTitle("设置")

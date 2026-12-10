@@ -30,21 +30,38 @@
 
 ## 手机 App
 
-到 [Releases](https://github.com/yaozongg/vdl/releases/latest) 下载：
+两部手机都是「**先在手机本机下载，失败再交给 Mac**」：在家在外都能直接下，不开 VPN、Mac 关机也能用；YouTube、「压缩 540p」以及本机下载失败的视频自动交给 Mac。
 
-| 平台 | 文件 | 安装 |
-|---|---|---|
-| 安卓 10+ | `vdl-android.apk` | 直接点开安装（允许「安装未知来源应用」） |
-| iPhone（iOS 15+） | `vdl-ios.ipa` | 用 [TrollStore](https://github.com/opa334/TrollStore) 安装。如果启动闪退，是签名问题：先用签名工具（如 appsdump3）重新签名再安装 |
+| 平台 | 版本 | 本机下载 | 说明 |
+|---|---|---|---|
+| 安卓 10+ | 视频下载 | 内置 yt-dlp（Python + ffmpeg + QuickJS） | 支持的平台和 Mac 一样，YouTube 也能本机下 |
+| iPhone | 视频下载（完整版） | 内置 Python 3.13 + yt-dlp，音视频用系统 AVFoundation 无损合并 | 抖音、小红书、B站、X、Instagram、TikTok；YouTube 交给 Mac |
+| iPhone | 视频下载国内 | Swift 原生解析，0.3MB | 只做抖音、小红书、B站（B站未登录最高 480p，更高清交给 Mac）；可和完整版同时安装 |
 
-装好后点右上角 ⚙️ 设置，填写：
+设置里可以关掉「优先在手机本机下载」，改为全部交给 Mac。
+
+### 安装
+
+- **安卓**：直接安装 APK（允许「安装未知来源应用」）。
+- **iPhone（TrollStore）**：用 **appsdump3** 签名后安装，否则启动闪退。不要用隔空投送（iOS 会直接交给 TrollStore 安装、跳过签名），用 LocalSend 传到手机再用 appsdump3 打开。Mac 上可以直接发送：`python3 tools/localsend.py <ipa> [手机IP]`（手机上 LocalSend 要开着）。
+
+### 连接 Mac（可选）
+
+点右上角 ⚙️ 设置，填写：
 
 - **Mac 地址**：Mac 的局域网 IP（在外面可通过 WireGuard 连回家）或 Tailscale IP
 - **令牌**：Mac 上 `~/vdl-server/token.txt` 的内容
 
-用法：在抖音 / 小红书 / B站等 App 里「分享 → 视频下载」，或复制链接后打开 App 自动识别 → 选清晰度（带预估大小）→ Mac 下载，App 显示进度 → 自动存入相册。
-
 > 发布版不内置令牌和地址。自己编译时 `ios/build.sh`、安卓 `gradle assembleRelease` 会从本机读取并写进 App，这样编出的安装包不要外传。
+
+### 自己编译 iPhone 版
+
+```bash
+# 完整版需要 BeeWare 的 Python iOS 包，解压到 ios-tools/python
+mkdir -p ios-tools/python && curl -L https://github.com/beeware/Python-Apple-support/releases/download/3.13-b19/Python-3.13-iOS-support.b19.tar.gz | tar -xz -C ios-tools/python
+ios/build.sh                 # 完整版 → VideoDownloader.ipa
+VARIANT=cn ios/build.sh      # 国内版 → VideoDownloader-CN.ipa
+```
 
 ## 功能
 
@@ -89,6 +106,10 @@ cd ~/vdl-server && ./install.sh
 | `app/` | Mac App（SwiftUI），`build.sh` 编译 |
 | `ios/` | iPhone App（SwiftUI + 分享扩展），`build.sh` 编译成 IPA；`PUBLIC=1` 编译不含令牌的发布版 |
 | `android/` | 安卓 App（Kotlin + Jetpack Compose），`gradle assembleRelease`；`VDL_PUBLIC=1` 编译发布版 |
+| `ios/py/` | iPhone 完整版内置 Python 的桥接（C）、入口脚本和打包脚本 |
+| `phone/vdl_local.py` | 手机本机下载逻辑（iPhone 内置 Python 和 a-Shell 共用） |
+| `shortcut/build_local.py` | 生成 a-Shell 快捷指令「视频下载-本机」（备用方案） |
+| `tools/localsend.py` | 从 Mac 通过 LocalSend 把文件发到手机 |
 | `shortcut/build.py` | 生成 iPhone 快捷指令（会把你的 token 和地址写进去，生成的文件不要外传） |
 | `shortcut/build_mac.py` | 生成 Mac 快捷指令 |
 | `launchd/` | 开机自启配置模板 |

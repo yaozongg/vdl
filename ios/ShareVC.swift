@@ -26,7 +26,7 @@ final class ShareVC: UIViewController {
             }
         }
         var c = URLComponents()
-        c.scheme = "vdl"; c.host = "dl"
+        c.scheme = Bundle.main.object(forInfoDictionaryKey: "VDLScheme") as? String ?? "vdl"; c.host = "dl"
         c.queryItems = [URLQueryItem(name: "text", value: parts.joined(separator: " "))]
         if let url = c.url { openApp(url) }
         try? await Task.sleep(nanoseconds: 300_000_000)

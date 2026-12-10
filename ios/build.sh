@@ -1,12 +1,20 @@
 #!/bin/zsh
 # 编译 iPhone 版「视频下载」并打包成 IPA（给巨魔 TrollStore 安装）
-# 用法：./build.sh   → 生成 build/VideoDownloader.ipa，并复制到「下载」文件夹
+# 用法：./build.sh（或 VARIANT=cn ./build.sh）→ 生成 build-*/*.ipa，并复制到「下载」文件夹
 set -e
 cd "$(dirname "$0")"
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 T=arm64-apple-ios15.0
-B=build; APP="$B/Payload/VideoDownloader.app"; EXT="$APP/PlugIns/Share.appex"
+# VARIANT=py（默认）：内置 Python + yt-dlp，支持的平台和 Mac 一样
+# VARIANT=cn        ：只用 Swift 原生解析抖音/小红书/B站，体积小
+VARIANT=${VARIANT:-py}
+if [[ $VARIANT == cn ]]; then
+    BID=local.vdl.ios.cn; NAME="视频下载国内"; SCHEME=vdlcn; IPA=VideoDownloader-CN.ipa; LOCAL=LocalNative.swift
+else
+    BID=local.vdl.ios; NAME="视频下载"; SCHEME=vdl; IPA=VideoDownloader.ipa; LOCAL=LocalPy.swift
+fi
+B=build-$VARIANT; APP="$B/Payload/VideoDownloader.app"; EXT="$APP/PlugIns/Share.appex"
 rm -rf "$B"; mkdir -p "$EXT"
 
 # Mac 地址和令牌写进 App（App 设置里也能改）
@@ -29,7 +37,15 @@ enum Config {
 EOF
 
 SW=(xcrun -sdk iphoneos swiftc -target $T -sdk "$SDK" -O -swift-version 5)
-$SW -parse-as-library App.swift "$B/Config.swift" -o "$APP/VideoDownloader"
+if [[ $VARIANT == py ]]; then
+    PYX=../ios-tools/python/Python.xcframework; FW=$PYX/ios-arm64
+    xcrun -sdk iphoneos clang -target $T -isysroot "$SDK" -O2 -F $FW -c py/pybridge.c -o "$B/pybridge.o"
+    $SW -parse-as-library App.swift AVMerge.swift $LOCAL "$B/Config.swift" -import-objc-header py/pybridge.h "$B/pybridge.o" \
+        -F $FW -Xlinker -weak_framework -Xlinker Python -Xlinker -rpath -Xlinker @executable_path/Frameworks -o "$APP/VideoDownloader"
+    ./py/install_python.sh "$APP" "$BID"
+else
+    $SW -parse-as-library App.swift AVMerge.swift $LOCAL "$B/Config.swift" -o "$APP/VideoDownloader"
+fi
 $SW -parse-as-library -application-extension ShareVC.swift -o "$EXT/Share" \
     -Xlinker -e -Xlinker _NSExtensionMain
 
@@ -39,9 +55,9 @@ sips -z 120 120 "$B/icon.png" --out "$APP/AppIcon60x60@2x.png" >/dev/null
 sips -z 180 180 "$B/icon.png" --out "$APP/AppIcon60x60@3x.png" >/dev/null
 sips -z 152 152 "$B/icon.png" --out "$APP/AppIcon76x76@2x~ipad.png" >/dev/null
 
-python3 -I - "$APP" "$EXT" <<'EOF'
+python3 -I - "$APP" "$EXT" "$BID" "$NAME" "$SCHEME" <<'EOF'
 import plistlib, sys
-app, ext = sys.argv[1], sys.argv[2]
+app, ext, bid, name, scheme = sys.argv[1:6]
 common = {
     "CFBundleDevelopmentRegion": "zh_CN", "CFBundleInfoDictionaryVersion": "6.0",
     "CFBundleShortVersionString": "1.0", "CFBundleVersion": "1",
@@ -50,10 +66,10 @@ common = {
     "NSAppTransportSecurity": {"NSAllowsArbitraryLoads": True},  # Mac 服务是 http
 }
 plistlib.dump(dict(common,
-    CFBundleIdentifier="local.vdl.ios", CFBundleName="视频下载", CFBundleDisplayName="视频下载",
+    CFBundleIdentifier=bid, CFBundleName=name, CFBundleDisplayName=name,
     CFBundleExecutable="VideoDownloader", CFBundlePackageType="APPL",
     CFBundleIcons={"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["AppIcon60x60"]}},
-    CFBundleURLTypes=[{"CFBundleURLName": "local.vdl.ios", "CFBundleURLSchemes": ["vdl"]}],
+    CFBundleURLTypes=[{"CFBundleURLName": bid, "CFBundleURLSchemes": [scheme]}],
     LSRequiresIPhoneOS=True, UILaunchScreen={}, UIRequiredDeviceCapabilities=["arm64"],
     UISupportedInterfaceOrientations=["UIInterfaceOrientationPortrait"],
     UIApplicationSceneManifest={"UIApplicationSupportsMultipleScenes": False},
@@ -61,7 +77,7 @@ plistlib.dump(dict(common,
     NSLocalNetworkUsageDescription="在家时通过局域网连接 Mac 上的下载服务",
 ), open(app + "/Info.plist", "wb"))
 plistlib.dump(dict(common,
-    CFBundleIdentifier="local.vdl.ios.share", CFBundleName="Share", CFBundleDisplayName="视频下载",
+    CFBundleIdentifier=bid + ".share", CFBundleName="Share", CFBundleDisplayName=name, VDLScheme=scheme,
     CFBundleExecutable="Share", CFBundlePackageType="XPC!",
     NSExtension={
         "NSExtensionPointIdentifier": "com.apple.share-services",
@@ -75,9 +91,10 @@ EOF
 printf 'APPL????' > "$APP/PkgInfo"
 
 # 巨魔会用自己的证书重签，这里先做 ad-hoc 签名
+for f in "$APP"/Frameworks/*.framework(N); do codesign -f -s - "$f"; done
 codesign -f -s - "$EXT"
 codesign -f -s - "$APP"
 
-(cd "$B" && zip -qry VideoDownloader.ipa Payload)
-[[ -z $PUBLIC ]] && cp "$B/VideoDownloader.ipa" ~/Downloads/
-echo "OK → ~/Downloads/VideoDownloader.ipa ($(du -h "$B/VideoDownloader.ipa" | cut -f1))"
+(cd "$B" && zip -qry $IPA Payload)
+[[ -z $PUBLIC ]] && cp "$B/$IPA" ~/Downloads/
+echo "OK → ~/Downloads/$IPA ($(du -h "$B/$IPA" | cut -f1))"
